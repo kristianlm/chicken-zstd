@@ -1,17 +1,21 @@
 (import zstd test
+        (only scheme.base open-input-bytevector open-input-string
+              read-u8 read-bytevector)
         chicken.port
         (only chicken.string conc)
         (only chicken.io read-string)
-        (only chicken.process with-input-from-pipe)
-        (only chicken.blob blob->string))
+        (only chicken.process with-input-from-pipe))
+
+(define zstd-frame
+  ;;#u8(40 181 47 253 4 104 121 0 0 "abcdefghijklmn\n" 244 166 6 75)
+   #u8(40 181 47 253 4 104 113 0 0 "abcdefghjiklm\n" 49 140 159 54))
 
 (test-group
  "decompression"
 
  (define (wifdip proc)
    (with-input-from-port
-       (decompressing-input-port ;;                  ,-- didn't compress well
-        (open-input-string "(\265/\375\x04hy\x00\x00abcdefghjiklmn\n\340M\332\342"))
+       (decompressing-input-port (open-input-bytevector zstd-frame))
      proc))
 
  (test "read all" "abcdefghjiklmn\n" (wifdip (lambda () (read-string #f))))
@@ -30,8 +34,7 @@
  (test "p s1k" "abcdefghjiklmn\n" (wifdip (lambda () (peek-char) (read-string 1024))))
 
  (with-input-from-port
-     (decompressing-input-port
-      (open-input-string "(\265/\375\x04hy\x00\x00abcdefghjiklmn\n\340M\332\342")
+     (decompressing-input-port (open-input-bytevector zstd-frame)
       buffer: (make-string 1)) ;; triger refills
    (lambda ()
      (test #\a (read-char))
@@ -40,8 +43,7 @@
      (test "eof" #!eof (read-string #f))))
 
  (with-input-from-port
-     (decompressing-input-port
-      (open-input-string "(\265/\375\x04hy\x00\x00abcdefghjiklmn\n\340M\332\342"))
+     (decompressing-input-port (open-input-bytevector zstd-frame))
    (lambda ()
      (test "ab" (read-string 2))
      (close-input-port (current-input-port))

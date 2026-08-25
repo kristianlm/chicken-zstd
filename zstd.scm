@@ -1,8 +1,7 @@
 (import chicken.foreign
         chicken.port
-        (only chicken.blob string->blob)
         (only chicken.memory move-memory!)
-        (only chicken.io read-string! write-string)
+        (only scheme.base read-bytevector! write-bytevector)
         (only chicken.gc set-finalizer!)
         (only chicken.memory.representation number-of-bytes))
 
@@ -55,12 +54,12 @@
       status
       (error "zstd error: " ((foreign-lambda c-string "ZSTD_getErrorName" size_t) status))))
 
-(define (zstd-cstream-compress zstream out out-pos in in-pos endOp)
+(define (zstd-cstream-compress zstream out out-pos in in-pos iend endOp)
 
   (define compressStream2
     (foreign-lambda* size_t ((ZSTD_CStream* zs)
-                             (scheme-pointer out) (size_t out_len) ((c-pointer size_t) out_pos)
-                             (scheme-pointer in)  (size_t  in_len) ((c-pointer size_t)  in_pos)
+                             (bytevector out) (size_t out_len) ((c-pointer size_t) out_pos)
+                             (bytevector in)  (size_t  in_len) ((c-pointer size_t)  in_pos)
                              (int endOp))
                      "ZSTD_outBuffer bo = { .dst = out, .size = out_len, .pos = *out_pos};"
                      "ZSTD_inBuffer  bi = { .src =  in, .size =  in_len, .pos =  *in_pos};"
@@ -77,8 +76,8 @@
                     ((end)      (foreign-value "ZSTD_e_end"      int))
                     (else (error "endOp must be one of (continue flush end)" endOp))))
            (status (compressStream2 zstream
-                                    out (number-of-bytes out) (location out_pos)
-                                    in  (number-of-bytes  in) (location  in_pos)
+                                    out (number-of-bytes  out) (location out_pos)
+                                    in  iend                   (location  in_pos)
                                     endOp)))
       (zstd-error? status)
       (values status out_pos in_pos))))
@@ -86,20 +85,22 @@
 (define (compressing-output-port #!optional (output-port (current-output-port))
                                  #!key
                                  (level 3) ;; official default
-                                 (buffer (make-string (* 1024 4))))
+                                 (buffer (make-bytevector (* 1024 4))))
 
   (let ((zs (new-zstd-cstream level: level)))
 
-    (define (feed! str type)
-      (let loop ((ipos 0))
-        (receive (status opos ipos) (zstd-cstream-compress zs buffer 0 str ipos type)
-          (write-string buffer opos output-port)
+    (define (feed! str start end type)
+      (let loop ((ipos start))
+        (receive (status opos ipos) (zstd-cstream-compress zs buffer 0 str ipos end type)
+          (write-bytevector buffer output-port 0 opos)
           (unless (zero? status)
             (loop ipos)))))
 
-    (make-output-port (lambda (str) (feed! str 'continue)) ;; write
-                      (lambda ()    (feed! ""  'end))      ;; close
-                      (lambda ()    (feed! ""  'flush))))) ;; flush
+    (make-binary-output-port
+     (lambda (byte)                            (feed! (bytevector byte) 0 1 'continue))
+     (lambda ()                                (feed! #u8() 0 0 'end))
+     #:force-output     (lambda ()             (feed! #u8() 0 0 'flush))
+     #:write-bytevector (lambda (bv start end) (feed! bv start end 'continue)))))
 
 (define (zstd-dstream-decompress zds out out-len out-pos in in-len in-pos)
 
@@ -110,8 +111,8 @@
                  ( in_pos size_t in-pos))
     (let* ((status ((foreign-lambda*
                      size_t ((ZSTD_DStream* zds)
-                             (scheme-pointer out) (size_t out_len) ((c-pointer size_t) out_pos)
-                             (scheme-pointer in)  (size_t in_len)  ((c-pointer size_t) in_pos))
+                             (bytevector out) (size_t out_len) ((c-pointer size_t) out_pos)
+                             (bytevector in)  (size_t in_len)  ((c-pointer size_t) in_pos))
                      "ZSTD_outBuffer bo = { .dst = out+*out_pos, .size = out_len, .pos = 0};"
                      "ZSTD_inBuffer  bi = { .src =  in, .size =  in_len, .pos =  *in_pos};"
                      "size_t status = ZSTD_decompressStream(zds, &bo, &bi);"
@@ -125,7 +126,10 @@
       (values status out_pos in_pos))))
 
 (define (decompressing-input-port #!optional (ip (current-input-port))
-                                  #!key (buffer (make-string (* 1024 4))))
+                                  #!key (buffer (make-bytevector (* 1024 4))))
+
+  (when (string? buffer) (set! buffer (##sys#slot buffer 0)))
+  (unless (bytevector? buffer) (error 'decompressing-input-port "buffer must be bytevector or string" buffer))
 
   (let ((z (new-zstd-dstream))
         (eif? #f)
@@ -153,7 +157,7 @@
                             (set! iend (- iend ipos))
                             (set! ipos 0))
                           ;; fill compressed buffer with as much as possible
-                          (let ((read (read-string! (number-of-bytes buffer) buffer ip iend)))
+                          (let ((read (read-bytevector! buffer ip iend (+ iend (number-of-bytes buffer)))))
 
                             (set! iend (+ iend read))
                             (if (zero? read) ;; ip reached eof
@@ -162,42 +166,43 @@
                     (- opos opos1)))))))
 
     (let ((eof? #f))
-      (let* ((buff (make-string 1))
-             (read-char (lambda ()
-                          (cond (eof? #!eof)
-                                ((> (read! buff 1 0) 0)
-                                 (string-ref buff 0))
-                                (else #!eof))))
+      (let* ((buff (make-bytevector 1))
+             (read1 (lambda ()
+                      (cond (eof? #!eof)
+                            ((> (read! buff 1 0) 0)
+                             (bytevector-u8-ref buff 0))
+                            (else #!eof))))
              (peek #f)
              (zip
-              (make-input-port
-               ;; read-char
+              (make-binary-input-port
+               ;; read-u8
                (lambda ()
                  (if peek
                      (let ((char peek))
                        (set! peek #f)
                        char)
-                     (read-char)))
-               ;; char-ready?
+                     (read1)))
+               ;; u8-ready?
                (lambda () #t)
                ;; close
                (lambda ()
                  (set! eof? #t)
                  (when z (zstd-dstream-free z))
                  (set! z #f)
-                 (set! buffer "")
+                 (set! buffer #u8())
                  #f)
-               ;; peek-char
+               #:peek-u8
                (lambda ()
-                 (unless peek (set! peek (read-char)))
+                 (unless peek (set! peek (read1)))
                  peek)
-               ;; read-string!
-               (lambda (port len str offset)
+               #:read-bytevector
+               (lambda (str start end)
                  (if eof? 0
-                     (if peek
-                         (begin (string-set! str offset peek)
-                                (set! peek #f)
-                                (+ 1 (read! str (- len 1) (+ offset 1))))
-                         (read! str len offset)))))))
-        (set-port-name! zip "(unzstd)")
+                     (let ((len (- end start)))
+                       (if peek
+                           (begin (bytevector-u8-set! str start peek)
+                                  (set! peek #f)
+                                  (+ 1 (read! str (- len 1) (+ start 1))))
+                           (read! str len start))))))))
+        (set! (port-name zip) "(unzstd)")
         zip))))
