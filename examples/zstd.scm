@@ -1,4 +1,4 @@
-(import zstd chicken.io chicken.port chicken.process-context)
+(import zstd scheme.base chicken.port chicken.process-context)
 
 (define level 
   (if (pair? (command-line-arguments))
