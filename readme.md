@@ -19,14 +19,17 @@ Hosted [here](https://github.com/kristianlm/chicken-zstd).
 Returns an output-port to which uncompressed data can be written, and
 its compressed form will be written to `output-port`. If `level` is
 supplied, it sets the compression level as documented by `man zstd`,
-and should be an integer in the range [1-19]. Closing this output-port
-does not close `output-port`.
+and should be an integer in the range [1-19]. The returned port must
+be closed with `close-output-port` in order to produce a valid
+zstd-compressed stream. This does not, however, close `output-port`.
 
     [procedure] (decompressing-input-port input-port) => input-port
 
 Returns an input-port from which uncompressed data can be
 read. Compressed data read, from `input-port`, will be read in the
-process. Closing this input-port does not close `input-port`.
+process. This port does not need to be closed, but doing so might free
+internal memory buffers sooner than if left to Chickens' GC. Closing
+this input-port does not close `input-port`.
 
 ## API Design
 
@@ -80,7 +83,6 @@ csc unzstd.scm
         z:  486KiB 0:00:00 [1.22MiB/s]
 7c363606a232e640bb0f9dce8b0023a78f7059ba  -
 ```
-
 
 ## Development status
 
